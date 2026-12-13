@@ -3,6 +3,14 @@ __pycache__/
 *.py[cod]
 .ipynb_checkpoints/
 
+# macOS / OS metadata
+._*
+.DS_Store
+
+# Generated run outputs
+outputs/
+runs/
+
 # Raw datasets too large for git history.
 # Force-add a single file later with: git add -f <path>
 data/mouse_brain/reference/sc_counts.csv

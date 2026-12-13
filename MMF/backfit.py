@@ -410,9 +410,9 @@ def copy_subset(parent, retained=None, seed=None):
     model._rng_state = parent._rng_state.clone()
     model._cuda_rng_state = None if parent._cuda_rng_state is None else parent._cuda_rng_state.clone()
     model._training_elbo = copy.copy(parent._training_elbo)
-    old_program_names = {f'{prefix}_{c}_{k}' for c, k in parent.programs for prefix in ['w', 'mu', 'dvar']}
+    old_program_names = {f'{prefix}_{c}_{k}' for c, k in parent.programs for prefix in ['w', 'raw_w', 'mu', 'dvar']}
     renamed = {f'{prefix}_{c}_{k}': f'{prefix}_{new[0]}_{new[1]}'
-        for (c, k), new in mapping.items() for prefix in ['w', 'mu', 'dvar']}
+        for (c, k), new in mapping.items() for prefix in ['w', 'raw_w', 'mu', 'dvar']}
     params, cons = {}, {}
     for name, parameter in parent._param_state['params'].items():
         if name.startswith('F_') or (name in old_program_names and name not in renamed):
@@ -446,7 +446,11 @@ def add_program(parent, c, idx, seed):
     d = model.latent_dim
     with model._scope(), torch.random.fork_rng(devices=model._cuda_devices), torch.no_grad():
         model._seed_rng(seed)
-        pyro.param(f'w_{c}_{k}', torch.ones(len(model.support_indices[c]), device=model.device, dtype=model.dtype)/len(model.support_indices[c]), constraint=constraints.simplex)
+        if getattr(model.config, 'w_constraint', 'simplex') == 'unconstrained_l2':
+            n_sup = len(model.support_indices[c])
+            pyro.param(f'raw_w_{c}_{k}', torch.ones(n_sup, device=model.device, dtype=model.dtype)/np.sqrt(max(n_sup, 1)), constraint=constraints.real)
+        else:
+            pyro.param(f'w_{c}_{k}', torch.ones(len(model.support_indices[c]), device=model.device, dtype=model.dtype)/len(model.support_indices[c]), constraint=constraints.simplex)
         pyro.param(f'mu_{c}_{k}', torch.zeros(d, device=model.device, dtype=model.dtype))
         pyro.param(f'dvar_{c}_{k}', torch.ones(d, device=model.device, dtype=model.dtype), constraint=constraints.positive)
         model.v[c, k] = model._tensor(1.)
@@ -475,28 +479,46 @@ def seed_program(model, parent, c, k, idx, seed):
         residual = (model.Y[idx]-rate)/(rate+1).sqrt()
         attributed = (residual*responsibility.sqrt())[:, ids]
         _, singular_values, vectors = torch.svd_lowrank(attributed, q=min(3, *attributed.shape), niter=4)
-        choices = []
-        for j in range(vectors.shape[1]):
-            for sign in [1, -1]:
-                positive = (sign*vectors[:, j]).clamp_min(0)
-                energy = positive.square().sum()
-                if energy >= .25:
-                    choices.append((float(positive.sum().square()/energy), j, sign, positive))
-        effective, j, sign, direction = min(choices, key=lambda row: row[0])
-        count = min(len(ids), max(8, min(50, int(np.ceil(np.sqrt(len(ids)))))))
-        chosen = direction.topk(count).indices
-        scale = model.N/len(idx)
-        information = scale*(rate*responsibility.square()).sum(0)[ids]
-        weights = torch.zeros_like(direction)
-        weights[chosen] = direction[chosen]/information[chosen].clamp_min(1).sqrt()
-        weights /= weights.sum()
-        weights = .95*weights + .05/len(ids)
-        pyro.param(f'w_{c}_{k}').unconstrained().copy_(transform_to(constraints.simplex).inv(weights))
+        w_constraint = getattr(model.config, 'w_constraint', 'simplex')
+        if w_constraint == 'unconstrained_l2':
+            j = 0
+            direction = vectors[:, 0]
+            sign = 1 if float(direction[int(direction.abs().argmax())]) >= 0 else -1
+            direction = sign * direction
+            energy = direction.square().sum().clamp_min(1e-12)
+            effective = float(direction.abs().sum().square() / energy)
+            count = min(len(ids), max(8, min(50, int(np.ceil(np.sqrt(len(ids)))))))
+            chosen = direction.abs().topk(count).indices
+            scale = model.N/len(idx)
+            information = scale*(rate*responsibility.square()).sum(0)[ids]
+            weights = torch.zeros_like(direction)
+            weights[chosen] = direction[chosen]/information[chosen].clamp_min(1).sqrt()
+            weights = weights / weights.norm().clamp_min(1e-8)
+            pyro.param(f'raw_w_{c}_{k}').unconstrained().copy_(weights)
+        else:
+            choices = []
+            for j in range(vectors.shape[1]):
+                for sign in [1, -1]:
+                    positive = (sign*vectors[:, j]).clamp_min(0)
+                    energy = positive.square().sum()
+                    if energy >= .25:
+                        choices.append((float(positive.sum().square()/energy), j, sign, positive))
+            effective, j, sign, direction = min(choices, key=lambda row: row[0])
+            count = min(len(ids), max(8, min(50, int(np.ceil(np.sqrt(len(ids)))))))
+            chosen = direction.topk(count).indices
+            scale = model.N/len(idx)
+            information = scale*(rate*responsibility.square()).sum(0)[ids]
+            weights = torch.zeros_like(direction)
+            weights[chosen] = direction[chosen]/information[chosen].clamp_min(1).sqrt()
+            weights /= weights.sum()
+            weights = .95*weights + .05/len(ids)
+            pyro.param(f'w_{c}_{k}').unconstrained().copy_(transform_to(constraints.simplex).inv(weights))
         w = model._w(c, k)
+        w_peak = w.abs().max().clamp_min(1e-8) if w_constraint == 'unconstrained_l2' else w.max()
         derivative = responsibility*w
         score = scale*((model.Y[idx]-rate)*derivative).sum(1)
         curvature = scale*(rate*derivative.square()).sum(1)
-        prior = (.7/w.max()).square()
+        prior = (.7/w_peak).square()
         if model.basis is None:
             # Identity-kernel simulation seeds use all training locations.
             assert len(idx) == model.N
@@ -510,7 +532,7 @@ def seed_program(model, parent, c, k, idx, seed):
             mean = torch.linalg.solve(precision, A.T@score.double()).to(model.dtype)
             variance = (1/precision.diagonal()).to(model.dtype)
             activity = model.basis@mean
-        mean *= (1.5/(activity.abs().max()*w.max())).clamp_max(1)
+        mean *= (1.5/(activity.abs().max()*w_peak)).clamp_max(1)
         pyro.param(f'mu_{c}_{k}').unconstrained().copy_(mean)
         pyro.param(f'dvar_{c}_{k}').unconstrained().copy_(variance.log())
         model._update_variance(c, k)

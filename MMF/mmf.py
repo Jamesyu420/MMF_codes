@@ -36,6 +36,7 @@ class FitConfig:
     warm_start_sweeps: int = 1
     jitter: float = 1e-6
     chunk_size: int = 256
+    w_constraint: str = "simplex"
 
 
 def _array(x):
@@ -70,6 +71,8 @@ class MMF:
     def __init__(self, Y, eta0, pi, coords=None, library_size=None,
                  programs_per_type=2, config=None):
         self.config = config or FitConfig()
+        if self.config.w_constraint not in {"simplex", "unconstrained_l2"}:
+            raise ValueError("w_constraint must be 'simplex' or 'unconstrained_l2'")
         self.device = torch.device(self.config.device)
         if self.device.type == "cuda" and self.device.index is None:
             self.device = torch.device("cuda", torch.cuda.current_device())
@@ -193,17 +196,26 @@ class MMF:
         d = self.latent_dim
         for c, k in self.programs:
             b = f"{c}_{k}"
-            weights = torch.randn(len(self.support_indices[c]), device=self.device,
-                                  dtype=self.dtype).softmax(0)
-            pyro.param(f"w_{b}", weights, constraint=constraints.simplex)
+            if self.config.w_constraint == "simplex":
+                weights = torch.randn(len(self.support_indices[c]), device=self.device,
+                                      dtype=self.dtype).softmax(0)
+                pyro.param(f"w_{b}", weights, constraint=constraints.simplex)
+            else:
+                raw = torch.randn(len(self.support_indices[c]), device=self.device,
+                                  dtype=self.dtype)
+                raw = raw / raw.norm().clamp_min(1e-8)
+                pyro.param(f"raw_w_{b}", raw, constraint=constraints.real)
             pyro.param(f"mu_{b}", 0.01 * torch.randn(d, device=self.device, dtype=self.dtype))
             pyro.param(f"dvar_{b}", self._tensor(np.ones(d)), constraint=constraints.positive)
             self.v[c, k] = self._tensor(1.0)
             self._add_program_optimizer(c, k)
 
+    def _w_param_name(self, c, k):
+        return f"w_{c}_{k}" if self.config.w_constraint == "simplex" else f"raw_w_{c}_{k}"
+
     def _add_program_optimizer(self, c, k):
         self._add_optimizer((c, k, "qw"),
-                            [f"mu_{c}_{k}", f"dvar_{c}_{k}", f"w_{c}_{k}"])
+                            [f"mu_{c}_{k}", f"dvar_{c}_{k}", self._w_param_name(c, k)])
 
     def _add_optimizer(self, key, names):
         """Expose only this block's parameters to SVI, never hide sample sites."""
@@ -274,8 +286,12 @@ class MMF:
             return self._pi().detach().clone()
 
     def _w(self, c, k):
+        if self.config.w_constraint == "simplex":
+            return torch.zeros_like(self.eta0[c]).scatter(
+                0, self.support_indices[c], pyro.param(f"w_{c}_{k}"))
+        raw = pyro.param(f"raw_w_{c}_{k}")
         return torch.zeros_like(self.eta0[c]).scatter(
-            0, self.support_indices[c], pyro.param(f"w_{c}_{k}"))
+            0, self.support_indices[c], raw / raw.norm().clamp_min(1e-8))
 
     def _q(self, c, k):
         b = f"{c}_{k}"
