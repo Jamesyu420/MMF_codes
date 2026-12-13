@@ -421,9 +421,33 @@ def main() -> None:
                 seed1_details["programs"][method] = pm
 
         # 2. RCTD (composition only)
-        rctd_path = _resolve_npz(args.baselines_dir / "RCTD", seed, ("{seed}.npz", "{seed}/final.npz"))
-        with np.load(rctd_path, allow_pickle=False) as rctd:
-            r_pi = rctd["pi"].astype(np.float64)
+        try:
+            rctd_path = _resolve_npz(
+                args.baselines_dir,
+                seed,
+                (
+                    "RCTD/{seed}.npz",
+                    "RCTD/{seed}/final.npz",
+                    "RCTD/{seed}/factors.npz",
+                    "sim_{seed}_RCTD/factors.npz",
+                    "sim_{seed}_RCTD/final.npz",
+                    "results/sim_{seed}_RCTD/factors.npz",
+                    "results/sim_{seed}_RCTD/final.npz",
+                ),
+            )
+            with np.load(rctd_path, allow_pickle=False) as rctd:
+                r_pi = rctd["pi"].astype(np.float64)
+        except FileNotFoundError:
+            csv_path = _resolve_npz(
+                args.baselines_dir,
+                seed,
+                (
+                    "sim_{seed}_RCTD/proportions.csv",
+                    "results/sim_{seed}_RCTD/proportions.csv",
+                    "RCTD/{seed}/proportions.csv",
+                ),
+            )
+            r_pi = pd.read_csv(csv_path, index_col=0).to_numpy(dtype=np.float64)
         pi_rs = [pearson_1d(t_pi[:, c], r_pi[:, c]) for c in range(5)]
         rmse = float(np.sqrt(np.mean((r_pi - t_pi) ** 2)))
         if arch_rctd is not None:
@@ -456,7 +480,19 @@ def main() -> None:
 
         # 3. Global baselines: STAMP, SpiceMix, NMF
         for method in ("STAMP", "SpiceMix", "NMF"):
-            bf_path = _resolve_npz(args.baselines_dir / method, seed, ("{seed}.npz", "{seed}/final.npz"))
+            bf_path = _resolve_npz(
+                args.baselines_dir,
+                seed,
+                (
+                    f"{method}/{{seed}}.npz",
+                    f"{method}/{{seed}}/final.npz",
+                    f"{method}/{{seed}}/factors.npz",
+                    f"sim_{{seed}}_{method}/factors.npz",
+                    f"sim_{{seed}}_{method}/final.npz",
+                    f"results/sim_{{seed}}_{method}/factors.npz",
+                    f"results/sim_{{seed}}_{method}/final.npz",
+                ),
+            )
             with np.load(bf_path, allow_pickle=False) as bf:
                 f_w = bf["loadings"].astype(np.float64)    # (10, G)
                 f_act = bf["activity"].astype(np.float64)  # (N, 10)

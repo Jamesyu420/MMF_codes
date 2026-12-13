@@ -22,24 +22,48 @@ import time
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Set
 
-import anndata as ad
 import numpy as np
 import pandas as pd
 import torch
 
-MACSGP_REPO = os.environ.get("MACSGP_REPO", "/import/home2/share/yqzeng/MacSGP/MacSGP")
-if MACSGP_REPO not in sys.path:
-    sys.path.insert(0, MACSGP_REPO)
+DEFAULT_MACSGP_REPO = os.environ.get("MACSGP_REPO", "").strip()
 
-import MacSGP  # noqa: E402
-from MacSGP.k_selection import (  # noqa: E402
-    _build_rep_model,
-    _keep_decision,
-    _mean_pairwise_abscos,
-    _round_outputs,
-    select_K_by_heldout_likelihood,
-)
-from MacSGP.model import Model, Model_deconv  # noqa: E402
+
+def _import_macsgp(macsgp_repo: Optional[str] = None) -> dict:
+    """Lazily import MacSGP after CLI parsing so --help works in any environment."""
+    repo = (macsgp_repo if macsgp_repo is not None else os.environ.get("MACSGP_REPO", "")).strip()
+    if repo:
+        repo_path = str(Path(repo).expanduser().resolve())
+        if repo_path not in sys.path:
+            sys.path.insert(0, repo_path)
+    try:
+        import MacSGP
+        from MacSGP.k_selection import (
+            _build_rep_model,
+            _keep_decision,
+            _mean_pairwise_abscos,
+            _round_outputs,
+            select_K_by_heldout_likelihood,
+        )
+        from MacSGP.model import Model, Model_deconv
+    except ImportError as exc:
+        raise ImportError(
+            "Could not import MacSGP (or its dependencies such as torch_geometric). "
+            "Run with the Python interpreter from your MacSGP environment and either "
+            "install MacSGP or set MACSGP_REPO=/path/to/MacSGP (or pass --macsgp-repo)."
+        ) from exc
+    resolved_repo = repo or str(Path(MacSGP.__file__).resolve().parent)
+    return {
+        "MacSGP": MacSGP,
+        "Model": Model,
+        "Model_deconv": Model_deconv,
+        "_build_rep_model": _build_rep_model,
+        "_keep_decision": _keep_decision,
+        "_mean_pairwise_abscos": _mean_pairwise_abscos,
+        "_round_outputs": _round_outputs,
+        "select_K_by_heldout_likelihood": select_K_by_heldout_likelihood,
+        "macsgp_repo": resolved_repo,
+    }
 
 
 def _sha256_file(path: Path) -> str:
@@ -103,7 +127,13 @@ def _sync_cuda(device: torch.device) -> None:
         torch.cuda.synchronize(device)
 
 
-def build_matched_adatas(npz_path: Path, k_cutoff: int = 6):
+def build_matched_adatas(
+    npz_path: Path, k_cutoff: int = 6, macsgp_repo: Optional[str] = None
+):
+    import anndata as ad
+
+    mods = _import_macsgp(macsgp_repo)
+    MacSGP = mods["MacSGP"]
     data = np.load(npz_path, allow_pickle=True)
     Y = np.asarray(data["Y"], dtype=np.float32)
     eta0 = np.asarray(data["eta0"], dtype=np.float32)
@@ -173,6 +203,7 @@ def select_K_synchronized_published(
     patch_size: int = 800,
     use_amp: bool = False,
     verbose: bool = False,
+    macsgp_repo: Optional[str] = None,
 ) -> dict:
     """Round-by-round synchronized greedy K-selection implementing MacSGP's
     published Supplementary Note 13 / Algorithm 1 rule:
@@ -183,6 +214,11 @@ def select_K_synchronized_published(
       - Stopped cell types are frozen immediately via model.freeze_from(c, r)
         before round r+1 so active-set dynamics match Algorithm 1 exactly.
     """
+    mods = _import_macsgp(macsgp_repo)
+    _build_rep_model = mods["_build_rep_model"]
+    _keep_decision = mods["_keep_decision"]
+    _mean_pairwise_abscos = mods["_mean_pairwise_abscos"]
+    _round_outputs = mods["_round_outputs"]
     if exclude_policy not in {"forbidden_from_start", "zeroed_post_search"}:
         raise ValueError(f"Unsupported exclude_policy: {exclude_policy}")
 
@@ -439,9 +475,21 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     )
     parser.add_argument("--patch-size", type=int, default=800, help="Gene patch size")
     parser.add_argument(
+        "--macsgp-repo",
+        type=str,
+        default=DEFAULT_MACSGP_REPO,
+        help="Optional path to a local MacSGP checkout (defaults to MACSGP_REPO env var if set).",
+    )
+    parser.add_argument(
         "--verbose", action="store_true", help="Print MacSGP training/selection logs"
     )
     args = parser.parse_args(argv)
+
+    mods = _import_macsgp(args.macsgp_repo)
+    Model = mods["Model"]
+    Model_deconv = mods["Model_deconv"]
+    select_K_by_heldout_likelihood = mods["select_K_by_heldout_likelihood"]
+    resolved_macsgp_repo = mods["macsgp_repo"]
 
     input_path = Path(args.input).resolve()
     out_dir = Path(args.output).resolve()
@@ -456,7 +504,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         torch.cuda.reset_peak_memory_stats(device)
 
     adata_st, adata_basis, eta0, genes, cell_types = build_matched_adatas(
-        input_path, k_cutoff=args.k_cutoff
+        input_path, k_cutoff=args.k_cutoff, macsgp_repo=args.macsgp_repo
     )
     ref_sha256 = _sha256_array(eta0)
     N, G = adata_st.shape
@@ -518,6 +566,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
             gene_patch=args.gene_patch,
             patch_size=args.patch_size,
             verbose=args.verbose,
+            macsgp_repo=args.macsgp_repo,
         )
         selected_ranks = list(kres["selected_ranks"])
         stop_reason_by_type = kres["stop_reason_by_type"]
@@ -641,7 +690,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
 
     manifest = {
         "method": "MacSGP",
-        "macsgp_repo": MACSGP_REPO,
+        "macsgp_repo": resolved_macsgp_repo,
         "input_path": str(input_path),
         "input_sha256": input_sha256,
         "ref_sha256": ref_sha256,

@@ -2,7 +2,8 @@
 """Generate Supplementary Figures S1, S2, S3, and S4 (100% vector PDF-1.4).
 
 Reads unified primary-50 rescoring outputs (`--rescore-dir`), representative seed
-raw fits (`--raw-fits-dir`), paired 4-regime metrics (`--paired4-csv`), and
+truth & MMF fits (either via `--truth-dir` + `--mmf-dir` from fresh runs, or via
+a pre-bundled `--raw-fits-dir`), paired 4-regime metrics (`--paired4-csv`), and
 baseline runtimes (`--runtime-csv`), and writes:
   - <output-dir>/FigS1_native_and_residual.pdf
   - <output-dir>/FigS2_runtime_boxplots.pdf
@@ -12,17 +13,15 @@ baseline runtimes (`--runtime-csv`), and writes:
 from __future__ import annotations
 
 import argparse
-import ast
 import csv
 import json
 import math
 import os
 import random
-import struct
-import zipfile
 from pathlib import Path
 
 import fitz  # PyMuPDF
+import numpy as np
 
 # Minimal valid blank PDF-1.4 template (zero external file dependency)
 MINIMAL_PDF14 = (
@@ -113,45 +112,102 @@ def new_pdf14_doc(width: float, height: float):
     return doc, page
 
 
-def read_npy(b: bytes):
-    assert b[:6] == b"\x93NUMPY"
-    major = b[6]
-    hlen = struct.unpack("<H", b[8:10])[0] if major == 1 else struct.unpack("<I", b[8:12])[0]
-    hstart = 10 if major == 1 else 12
-    hdr = ast.literal_eval(b[hstart : hstart + hlen].decode("latin1").strip())
-    shape = hdr["shape"]
-    n = 1
-    for s in shape:
-        n *= s
-    fmt = "<" + str(n) + {"<f8": "d", "<f4": "f", "<i8": "q", "<i4": "i", "|b1": "?"}[hdr["descr"]]
-    return shape, struct.unpack(fmt, b[hstart + hlen : hstart + hlen + struct.calcsize(fmt)])
+def _resolve_first(base_dir: Path, patterns: tuple[str, ...], label: str) -> Path:
+    tried = []
+    for rel in patterns:
+        p = base_dir / rel
+        if p.is_file():
+            return p
+        tried.append(str(p))
+    raise FileNotFoundError(f"Could not find {label}. Tried: {tried}")
 
 
-def reshape2d(shape, vals):
-    r, c = shape
-    return [vals[i * c : (i + 1) * c] for i in range(r)]
-
-
-def load_npz_pure(path: Path):
-    with zipfile.ZipFile(path) as z:
-        out = {}
-        for k in z.namelist():
-            if k.endswith(".npy"):
-                out[k[:-4]] = read_npy(z.read(k))
+def load_npz_numeric(path: Path, keys: tuple[str, ...] | None = None) -> dict[str, np.ndarray]:
+    """Load numeric arrays from an .npz archive, safely ignoring string/Unicode metadata."""
+    with np.load(path, allow_pickle=False) as d:
+        names = keys if keys is not None else tuple(d.files)
+        out: dict[str, np.ndarray] = {}
+        for k in names:
+            if k in d.files:
+                arr = d[k]
+                if arr.dtype.kind in ("f", "i", "u", "b"):
+                    out[k] = np.asarray(arr, dtype=np.float64)
         return out
 
 
-def _resolve_mmf_npz(raw_fits_dir: Path, seed: int) -> Path:
-    for rel in (
-        f"mmf_tau009/{seed}.npz",
-        f"mmf/{seed}.npz",
-        f"mmf_tau009/sim_{seed}_MMF/final.npz",
-        f"mmf/sim_{seed}_MMF/final.npz",
-    ):
-        p = raw_fits_dir / rel
-        if p.is_file():
-            return p
-    raise FileNotFoundError(f"Could not find MMF NPZ for seed {seed} under {raw_fits_dir}")
+def _load_truth_h(
+    seed: int,
+    raw_fits_dir: Path | None,
+    truth_dir: Path | None,
+    truth_macsgp_dir: Path | None,
+) -> list[list[float]]:
+    if truth_dir is not None:
+        p = _resolve_first(
+            truth_dir,
+            (
+                f"input_{seed}/evaluation_only.npz",
+                f"{seed}/evaluation_only.npz",
+                f"{seed}.npz",
+            ),
+            f"truth NPZ for seed {seed}",
+        )
+    elif truth_macsgp_dir is not None:
+        p = _resolve_first(truth_macsgp_dir, (f"{seed}.npz",), f"truth+MacSGP NPZ for seed {seed}")
+    elif raw_fits_dir is not None:
+        p = _resolve_first(
+            raw_fits_dir,
+            (
+                f"truth_and_macsgp/{seed}.npz",
+                f"inputs/input_{seed}/evaluation_only.npz",
+                f"input_{seed}/evaluation_only.npz",
+                f"{seed}/evaluation_only.npz",
+            ),
+            f"truth NPZ for seed {seed}",
+        )
+    else:
+        raise ValueError("Provide --truth-dir, --truth-macsgp-dir, or --raw-fits-dir.")
+    d = load_npz_numeric(p, keys=("h_true", "truth_h_true"))
+    if "h_true" in d:
+        return d["h_true"].tolist()
+    if "truth_h_true" in d:
+        return d["truth_h_true"].tolist()
+    raise KeyError(f"Expected 'h_true' or 'truth_h_true' in {p}")
+
+
+def _load_mmf_h(
+    seed: int,
+    raw_fits_dir: Path | None,
+    mmf_dir: Path | None,
+) -> list[list[float]]:
+    if mmf_dir is not None:
+        p = _resolve_first(
+            mmf_dir,
+            (
+                f"{seed}.npz",
+                f"sim_{seed}_MMF/final.npz",
+                f"{seed}/final.npz",
+            ),
+            f"MMF NPZ for seed {seed}",
+        )
+    elif raw_fits_dir is not None:
+        p = _resolve_first(
+            raw_fits_dir,
+            (
+                f"mmf_tau009/{seed}.npz",
+                f"mmf/{seed}.npz",
+                f"mmf_tau009/sim_{seed}_MMF/final.npz",
+                f"mmf/sim_{seed}_MMF/final.npz",
+                f"sim_{seed}_MMF/final.npz",
+                f"{seed}/final.npz",
+            ),
+            f"MMF NPZ for seed {seed}",
+        )
+    else:
+        raise ValueError("Provide --mmf-dir or --raw-fits-dir.")
+    d = load_npz_numeric(p, keys=("h_mean",))
+    if "h_mean" not in d:
+        raise KeyError(f"Expected 'h_mean' in {p}")
+    return d["h_mean"].tolist()
 
 
 def box_stats(vals):
@@ -310,7 +366,18 @@ def load_finalized_data(rescore_dir: Path, paired4_csv: Path, runtime_csv: Path)
     return {"rmse": rmse, "pi_by_type": pi_by_type, "w_by_prog": w_by_prog, "h_by_prog": h_by_prog, "rt_sec": rt_sec}
 
 
-def build_fig_s1(data, rescore_dir: Path, raw_fits_dir: Path, out_dir: Path, font_reg_path: str, font_bold_path: str, seed: int = 2026102901):
+def build_fig_s1(
+    data,
+    rescore_dir: Path,
+    raw_fits_dir: Path | None,
+    out_dir: Path,
+    font_reg_path: str,
+    font_bold_path: str,
+    seed: int = 2026102901,
+    truth_dir: Path | None = None,
+    mmf_dir: Path | None = None,
+    truth_macsgp_dir: Path | None = None,
+):
     font_reg = fitz.Font(fontfile=font_reg_path)
     W, H = 582.50, 323.0
     doc, page = new_pdf14_doc(W, H)
@@ -321,11 +388,9 @@ def build_fig_s1(data, rescore_dir: Path, raw_fits_dir: Path, out_dir: Path, fon
     sh.draw_rect(fitz.Rect(0, 0, W, H))
     sh.finish(fill=WHITE, color=None)
 
-    tm = load_npz_pure(raw_fits_dir / "truth_and_macsgp" / f"{seed}.npz")
-    mmf = load_npz_pure(_resolve_mmf_npz(raw_fits_dir, seed))
     det = json.loads((rescore_dir / f"seed_{seed}_details.json").read_text())
-    t_h = reshape2d(*tm["truth_h_true"])
-    f_h = reshape2d(*mmf["h_mean"])
+    t_h = _load_truth_h(seed, raw_fits_dir, truth_dir, truth_macsgp_dir)
+    f_h = _load_mmf_h(seed, raw_fits_dir, mmf_dir)
 
     panel_rects = [
         fitz.Rect(49.84, 21.85, 188.12, 122.16),
@@ -740,7 +805,10 @@ def verify_outputs(out_dir: Path):
 def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--rescore-dir", type=Path, required=True, help="Directory containing unified primary-50 rescore CSVs and seed_2026102901_details.json.")
-    p.add_argument("--raw-fits-dir", type=Path, required=True, help="Directory containing truth_and_macsgp/ and mmf_tau009/ (or mmf/) NPZ fits.")
+    p.add_argument("--raw-fits-dir", type=Path, default=None, help="Optional combined directory containing truth_and_macsgp/ and mmf_tau009/ (or mmf/) NPZ fits.")
+    p.add_argument("--truth-dir", type=Path, default=None, help="Alternative to --raw-fits-dir: directory containing input_<seed>/evaluation_only.npz.")
+    p.add_argument("--truth-macsgp-dir", type=Path, default=None, help="Alternative to --truth-dir: directory containing combined truth+MacSGP <seed>.npz files.")
+    p.add_argument("--mmf-dir", type=Path, default=None, help="Alternative to --raw-fits-dir: directory containing MMF <seed>.npz or sim_<seed>_MMF/final.npz.")
     p.add_argument("--paired4-csv", type=Path, required=True, help="Path to 4-regime per_dataset_metrics.csv (for MMF & MacSGP runtimes in Fig S2).")
     p.add_argument("--runtime-csv", type=Path, required=True, help="Path to runtime_source.csv (for STAMP, SpiceMix, NMF runtimes in Fig S2).")
     p.add_argument("--output-dir", type=Path, required=True, help="Output directory for FigS1..FigS4 PDFs.")
@@ -751,12 +819,25 @@ def parse_args() -> argparse.Namespace:
 
 def main():
     args = parse_args()
+    if args.raw_fits_dir is None and ((args.truth_dir is None and args.truth_macsgp_dir is None) or args.mmf_dir is None):
+        raise ValueError("Provide --raw-fits-dir OR both (--truth-dir or --truth-macsgp-dir) and --mmf-dir.")
     font_reg_path = resolve_dejavu_font("DejaVuSans.ttf", args.font_dir)
     font_bold_path = resolve_dejavu_font("DejaVuSans-Bold.ttf", args.font_dir)
     args.output_dir.mkdir(parents=True, exist_ok=True)
 
     data = load_finalized_data(args.rescore_dir, args.paired4_csv, args.runtime_csv)
-    build_fig_s1(data, args.rescore_dir, args.raw_fits_dir, args.output_dir, font_reg_path, font_bold_path, seed=args.seed)
+    build_fig_s1(
+        data,
+        args.rescore_dir,
+        args.raw_fits_dir,
+        args.output_dir,
+        font_reg_path,
+        font_bold_path,
+        seed=args.seed,
+        truth_dir=args.truth_dir,
+        mmf_dir=args.mmf_dir,
+        truth_macsgp_dir=args.truth_macsgp_dir,
+    )
     build_fig_s2(data, args.output_dir, font_reg_path)
     build_fig_s3(data, args.output_dir, font_reg_path, font_bold_path)
     build_fig_s4(data, args.output_dir, font_reg_path, font_bold_path)
