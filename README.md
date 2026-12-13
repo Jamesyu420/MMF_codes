@@ -13,6 +13,7 @@ MMF represents spatial gene expression as a mixture of cell types, with nonnegat
 ├── Simulation
 ├── Mouse_brain
 ├── Colorectal_cancer
+├── pyproject.toml
 └── README.md
 ```
 
@@ -24,9 +25,10 @@ MMF represents spatial gene expression as a mixture of cell types, with nonnegat
 ## Installation
 
 ```bash
-pip install -r MMF/requirements.txt
-pip install -e ./MMF
+pip install -e .
 ```
+
+Use `pip install .` for a standard install, or `pip install -e ".[experiments]"` (alternatively `pip install -r MMF/requirements.txt`) to include optional dependencies for preprocessing, baselines, and figure generation.
 
 ## Contact
 

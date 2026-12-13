@@ -3,6 +3,11 @@ __pycache__/
 *.py[cod]
 .ipynb_checkpoints/
 
+# Packaging build artifacts
+*.egg-info/
+build/
+dist/
+
 # macOS / OS metadata
 ._*
 .DS_Store
